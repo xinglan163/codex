@@ -11,6 +11,6 @@ This isolated simulation extracts the retry branches from the source and substit
 For native tests, from codex-rs:
 
     cargo test --locked -p codex-core --lib missing_reasoning
-    cargo test --locked -p codex-core --test suite remote_compact_v2_retries_missing_reasoning_on_a_request_copy
+    cargo test --locked -p codex-core --test all remote_compact_v2_retries_missing_reasoning_on_a_request_copy
 
 The workaround omits one rejected reasoning summary from the retry. This may affect the generated summary. It does not change persistence settings, and intentionally does not handle multiple missing IDs or different error messages.
