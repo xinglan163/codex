@@ -30,6 +30,7 @@ use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
 use codex_history::CodexHarnessMetadata;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ResponseItem;
@@ -259,6 +260,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
     responses_metadata.tool_namespaces_info = tool_router.tool_namespaces_info().cloned();
     let mut audio_retries = 0;
     let mut retried_file = false;
+    let mut missing_id: Option<String> = None;
     let RemoteCompactionV2Output {
         compaction_output,
         response_id,
@@ -281,7 +283,14 @@ pub(super) async fn run_remote_compact_v2_attempt(
             .input
             .push(ResponseItem::CompactionTrigger {});
         // A retry can edit its input while the worker still holds this attempt's snapshot.
-        let trace_prompt = Arc::clone(&prompt);
+        // Keep checkpoint history and attribution intact. Only project the wire copy.
+        let mut wire_prompt = Arc::clone(&prompt);
+        if let Some(id) = missing_id.as_deref() {
+            Arc::make_mut(&mut wire_prompt)
+                .input
+                .retain(|item| summary_only_id(item) != Some(id));
+        }
+        let trace_prompt = Arc::clone(&wire_prompt);
         let trace_model = model_info.slug.clone();
         let trace_attempt = compaction_trace.start_attempt(move || {
             serde_json::json!({
@@ -295,7 +304,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
             request,
             sess,
             step_context,
-            &prompt,
+            &wire_prompt,
             &responses_metadata,
             &mut transport,
             submitted_audio.as_ref(),
@@ -310,8 +319,25 @@ pub(super) async fn run_remote_compact_v2_attempt(
             Ok(output) => break output,
             Err(error) => error,
         };
+        drop(wire_prompt);
         let input = &mut Arc::make_mut(&mut prompt).input;
         input.pop(); // A compaction trigger belongs only to the request.
+        if missing_id.is_none()
+            && let CodexErrorDetails::UnexpectedStatus(response) = error.details()
+            && response.status.as_u16() == 404
+        {
+            let message = response.extract_error_message();
+            if let Some(id) = missing_reasoning_id(
+                message.as_deref().unwrap_or(response.body.trim()),
+                input.iter().filter_map(summary_only_id),
+            ) {
+                missing_id = Some(id.to_owned());
+                if let CompactionRequestTransport::Foreground(client, _) = &mut transport {
+                    client.discard_websocket_continuation("missing_reasoning_retry");
+                }
+                continue;
+            }
+        }
         if budget_audio && crate::compact_audio::combined_limit(error.details()) {
             // A later file rejection can free room even when the first
             // request fit our estimate and only Responses detected overflow.
@@ -455,4 +481,49 @@ pub(crate) async fn run_background_compaction(
         cutoff_world_state,
         attempt,
     })
+}
+
+fn summary_only_id(item: &ResponseItem) -> Option<&str> {
+    match item {
+        ResponseItem::Reasoning {
+            id: Some(id),
+            content: None,
+            encrypted_content: None,
+            ..
+        } => Some(id.as_str()),
+        _ => None,
+    }
+}
+
+fn missing_reasoning_id<'a, 'b>(
+    message: &'a str,
+    candidates: impl Iterator<Item = &'b str>,
+) -> Option<&'a str> {
+    let (id, _) = message
+        .strip_prefix("Item with id '")?
+        .split_once("' not found. Items are not persisted when `store` is set to false.")?;
+    (id.starts_with("rs_") && candidates.filter(|candidate| *candidate == id).count() == 1)
+        .then_some(id)
+}
+
+#[cfg(test)]
+mod missing_reasoning_tests {
+    use super::missing_reasoning_id;
+
+    #[test]
+    fn only_retry_an_unambiguous_missing_reasoning_item() {
+        let message = "Item with id 'rs_wb_test' not found. Items are not persisted when `store` is set to false. Try again";
+        let id = "rs_wb_test";
+        assert_eq!(missing_reasoning_id(message, [id].into_iter()), Some(id));
+        assert_eq!(
+            missing_reasoning_id(message, ["rs_other"].into_iter()),
+            None
+        );
+        assert_eq!(missing_reasoning_id(message, [id, id].into_iter()), None);
+        assert_eq!(missing_reasoning_id("Not Found", [id].into_iter()), None);
+        assert_eq!(
+            missing_reasoning_id(&message.replace(id, "msg_test"), ["msg_test"].into_iter()),
+            None
+        );
+    }
 }
